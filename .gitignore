@@ -1,0 +1,12 @@
+# Kbuild/DKMS build outputs
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.o
+.*.cmd
+.module-common.o
+.tmp_versions/
+Module.markers
+Module.symvers
+modules.order
