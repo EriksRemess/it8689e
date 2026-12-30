@@ -22,6 +22,17 @@ sudo dkms install it8689e/0.1.2
 sudo modprobe it8689e
 ```
 
+## Autoload on boot
+
+After installing with DKMS:
+
+```sh
+echo it8689e | sudo tee /etc/modules-load.d/it8689e.conf
+```
+
+The module probes the Super I/O chip when it is loaded, so listing the module
+there is enough for systemd to load it on boot.
+
 This driver defaults to ignoring the IT8689E ACPI I/O resource conflict that
 some boards declare for the hwmon registers. To restore strict ACPI conflict
 handling, load with:
