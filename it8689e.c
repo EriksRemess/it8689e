@@ -21,6 +21,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/bitops.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -100,12 +101,16 @@ static inline int superio_enter(int ioreg, bool noentry)
 	return 0;
 }
 
+static inline void __superio_exit(int ioreg)
+{
+	outb(0x02, ioreg);
+	outb(0x02, ioreg + 1);
+}
+
 static inline void superio_exit(int ioreg, bool noexit)
 {
-	if (!noexit) {
-		outb(0x02, ioreg);
-		outb(0x02, ioreg + 1);
-	}
+	if (!noexit)
+		__superio_exit(ioreg);
 	release_region(ioreg, 2);
 }
 
@@ -238,7 +243,6 @@ struct it87_sio_data {
 	u8 skip_fan;
 	u8 skip_pwm;
 	u8 smbus_bitmap;
-	u8 ec_special_config;
 };
 
 /*
@@ -298,10 +302,12 @@ static int adc_lsb(const struct it87_data *data, int nr)
 	return lsb;
 }
 
-static u8 in_to_reg(const struct it87_data *data, int nr, long val)
+static u8 in_to_reg(const struct it87_data *data, int nr, unsigned long val)
 {
-	val = DIV_ROUND_CLOSEST(val * 10, adc_lsb(data, nr));
-	return clamp_val(val, 0, 255);
+	int lsb = adc_lsb(data, nr);
+
+	val = min(val, 255UL * lsb / 10);
+	return DIV_ROUND_CLOSEST(val * 10, lsb);
 }
 
 static int in_from_reg(const struct it87_data *data, int nr, int val)
@@ -311,8 +317,9 @@ static int in_from_reg(const struct it87_data *data, int nr, int val)
 
 static inline u16 FAN16_TO_REG(long rpm)
 {
-	if (rpm == 0)
+	if (rpm <= 0)
 		return 0xffff;
+	rpm = min(rpm, 1000000L);
 	return clamp_val((1350000 + rpm) / (rpm * 2), 1, 0xfffe);
 }
 
@@ -320,8 +327,11 @@ static inline u16 FAN16_TO_REG(long rpm)
 #define FAN16_FROM_REG(val) ((val) == 0 ? -1 : (val) == 0xffff ? 0 : \
 			     1350000 / ((val) * 2))
 
-#define TEMP_TO_REG(val) (clamp_val(((val) < 0 ? (((val) - 500) / 1000) : \
-				    ((val) + 500) / 1000), -128, 127))
+static inline int TEMP_TO_REG(long val)
+{
+	return DIV_ROUND_CLOSEST(clamp_val(val, -128000, 127000), 1000);
+}
+
 #define TEMP_FROM_REG(val) ((val) * 1000)
 
 static u8 pwm_to_reg(const struct it87_data *data, long val)
@@ -359,33 +369,30 @@ static int smbus_disable(struct it87_data *data)
 {
 	int err;
 
-	if (data->smbus_bitmap) {
-		err = superio_enter(data->sioaddr, false);
-		if (err)
-			return err;
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config & ~data->smbus_bitmap);
-		superio_exit(data->sioaddr, false);
-	}
+	if (!data->smbus_bitmap)
+		return 0;
+
+	err = superio_enter(data->sioaddr, false);
+	if (err)
+		return err;
+	superio_select(data->sioaddr, PME);
+	data->ec_special_config = superio_inb(data->sioaddr, IT87_SPECIAL_CFG_REG);
+	superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
+		     data->ec_special_config & ~it8689e_config.smbus_bitmap);
+	/* Leave configuration mode but keep the ports reserved until restore. */
+	__superio_exit(data->sioaddr);
 	return 0;
 }
 
-static int smbus_enable(struct it87_data *data)
+static void smbus_restore(struct it87_data *data)
 {
-	int err;
+	if (!data->smbus_bitmap)
+		return;
 
-	if (data->smbus_bitmap) {
-		err = superio_enter(data->sioaddr, false);
-		if (err)
-			return err;
-
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config);
-		superio_exit(data->sioaddr, false);
-	}
-	return 0;
+	__superio_enter(data->sioaddr);
+	superio_select(data->sioaddr, PME);
+	superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG, data->ec_special_config);
+	superio_exit(data->sioaddr, false);
 }
 
 /*
@@ -455,7 +462,7 @@ static int it87_lock(struct it87_data *data)
 
 static void it87_unlock(struct it87_data *data)
 {
-	smbus_enable(data);
+	smbus_restore(data);
 	mutex_unlock(&data->update_lock);
 }
 
@@ -553,7 +560,7 @@ static struct it87_data *it87_update_device(struct device *dev)
 		data->extra = it87_read_value(data, IT87_REG_TEMP_EXTRA);
 		data->last_updated = jiffies;
 		data->valid = true;
-		smbus_enable(data);
+		smbus_restore(data);
 	}
 unlock:
 	mutex_unlock(&data->update_lock);
@@ -739,38 +746,28 @@ static SENSOR_DEVICE_ATTR_2(temp6_input, S_IRUGO, show_temp, NULL, 5, 0);
 
 static int get_temp_type(struct it87_data *data, int index)
 {
-	/*
-	 * 2 is deprecated;
-	 * 3 = thermal diode;
-	 * 4 = thermistor;
-	 * 0 = disabled
-	 */
-	u8 reg;
-	int type = 0;
-
-	reg = it87_read_value(data, IT87_REG_TEMP_ENABLE);
-
-	if (type || index >= 3)
-		return type;
-
-	if (reg & BIT(index))
-		type = 3;	/* thermal diode */
-	else if (reg & BIT(index + 3))
-		type = 4;	/* thermistor */
-
-	return type;
+	if (data->sensor & BIT(index))
+		return 3;	/* thermal diode */
+	if (data->sensor & BIT(index + 3))
+		return 4;	/* thermistor */
+	return 0;		/* disabled */
 }
 
 static ssize_t show_temp_type(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
 	struct sensor_device_attribute *sensor_attr = to_sensor_dev_attr(attr);
-	struct it87_data *data = it87_update_device(dev);
+	struct it87_data *data = dev_get_drvdata(dev);
+	int type, err;
 
-	if (IS_ERR(data))
-		return PTR_ERR(data);
+	err = it87_lock(data);
+	if (err)
+		return err;
+	data->sensor = it87_read_value(data, IT87_REG_TEMP_ENABLE);
+	type = get_temp_type(data, sensor_attr->index);
+	it87_unlock(data);
 
-	return sprintf(buf, "%d\n", get_temp_type(data, sensor_attr->index));
+	return sprintf(buf, "%d\n", type);
 }
 
 static ssize_t set_temp_type(struct device *dev, struct device_attribute *attr,
@@ -962,50 +959,39 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 	if (kstrtol(buf, 10, &val) < 0 || val < 0 || val > 2)
 		return -EINVAL;
 
-	/* Check trip points before switching to automatic mode */
-	if (val == 2) {
-		if (check_trip_points(dev, nr) < 0)
-			return -EINVAL;
-	}
-
 	err = it87_lock(data);
 	if (err)
 		return err;
 
-	if (val == 0) {
-		if (nr < 3) {
-			int tmp;
-			/* make sure the fan is on when in on/off mode */
-			tmp = it87_read_value(data, IT87_REG_FAN_CTL);
-			it87_write_value(data, IT87_REG_FAN_CTL, tmp | BIT(nr));
-			/* set on/off mode */
-			data->fan_main_ctrl &= ~BIT(nr);
-			it87_write_value(data, IT87_REG_FAN_MAIN_CTRL,
-					 data->fan_main_ctrl);
-		} else {
-			u8 ctrl;
+	if (nr < 3)
+		data->fan_main_ctrl = it87_read_value(data, IT87_REG_FAN_MAIN_CTRL);
 
-			/* No on/off mode, set maximum pwm value */
-			data->pwm_duty[nr] = pwm_to_reg(data, 0xff);
-			it87_write_value(data, IT87_REG_PWM_DUTY[nr],
-					 data->pwm_duty[nr]);
-			/* and set manual mode */
-			ctrl = (data->pwm_ctrl[nr] & 0x7c) |
-				data->pwm_temp_map[nr];
-			data->pwm_ctrl[nr] = ctrl;
-			it87_write_value(data, IT87_REG_PWM[nr], ctrl);
-		}
+	if (val == 0 && nr < 3) {
+		/* Turn the fan on before switching to on/off mode. */
+		data->fan_ctl = it87_read_value(data, IT87_REG_FAN_CTL) | BIT(nr);
+		it87_write_value(data, IT87_REG_FAN_CTL, data->fan_ctl);
+		data->fan_main_ctrl &= ~BIT(nr);
+		it87_write_value(data, IT87_REG_FAN_MAIN_CTRL, data->fan_main_ctrl);
 	} else {
-		u8 ctrl;
+		/* Validate the current curve and preserve the hardware temperature map. */
+		it87_update_pwm_ctrl(data, nr);
+		if (val == 2) {
+			err = check_trip_points(dev, nr);
+			if (err) {
+				it87_unlock(data);
+				return err;
+			}
+			data->pwm_ctrl[nr] |= BIT(7);
+		} else {
+			data->pwm_ctrl[nr] &= ~BIT(7);
+		}
+		it87_write_value(data, IT87_REG_PWM[nr], data->pwm_ctrl[nr]);
 
-		ctrl = (data->pwm_ctrl[nr] & 0x7c) |
-			data->pwm_temp_map[nr];
-		if (val != 1)
-			ctrl |= 0x80;
-		data->pwm_ctrl[nr] = ctrl;
-		it87_write_value(data, IT87_REG_PWM[nr], ctrl);
-
-		if (nr < 3) {
+		if (val == 0) {
+			/* PWM4..6 have no on/off mode. Duty is writable only in manual mode. */
+			data->pwm_duty[nr] = 0xff;
+			it87_write_value(data, IT87_REG_PWM_DUTY[nr], data->pwm_duty[nr]);
+		} else if (nr < 3) {
 			/* set SmartGuardian mode */
 			data->fan_main_ctrl |= BIT(nr);
 			it87_write_value(data, IT87_REG_FAN_MAIN_CTRL,
@@ -1104,7 +1090,7 @@ static ssize_t show_pwm_temp_map(struct device *dev,
 	map = data->pwm_temp_map[nr];
 	if (map >= 3)
 		map = 0;	/* Should never happen */
-	if (nr >= 3)		/* pwm channels 3..6 map to temp4..6 */
+	if (nr >= 3)		/* pwm4..6 map to temp4..6 */
 		map += 3;
 
 	return sprintf(buf, "%d\n", (int)BIT(map));
@@ -1117,45 +1103,27 @@ static ssize_t set_pwm_temp_map(struct device *dev,
 	struct sensor_device_attribute *sensor_attr = to_sensor_dev_attr(attr);
 	struct it87_data *data = dev_get_drvdata(dev);
 	int nr = sensor_attr->index;
-	long val;
+	unsigned long val;
+	unsigned int channel;
 	int err;
-	u8 reg;
 
-	if (kstrtol(buf, 10, &val) < 0)
+	if (kstrtoul(buf, 10, &val) < 0 || !is_power_of_2(val))
 		return -EINVAL;
 
-	if (nr >= 3)
-		val -= 3;
-
-	switch (val) {
-	case BIT(0):
-		reg = 0x00;
-		break;
-	case BIT(1):
-		reg = 0x01;
-		break;
-	case BIT(2):
-		reg = 0x02;
-		break;
-	default:
+	/* Each group of three PWM outputs uses its own three temperature inputs. */
+	channel = __ffs(val);
+	if (channel / 3 != nr / 3)
 		return -EINVAL;
-	}
 
 	err = it87_lock(data);
 	if (err)
 		return err;
 
 	it87_update_pwm_ctrl(data, nr);
-	data->pwm_temp_map[nr] = reg;
-	/*
-	 * If we are in automatic mode, write the temp mapping immediately;
-	 * otherwise, just store it for later use.
-	 */
-	if (data->pwm_ctrl[nr] & 0x80) {
-		data->pwm_ctrl[nr] = (data->pwm_ctrl[nr] & 0xfc) |
-						data->pwm_temp_map[nr];
-		it87_write_value(data, IT87_REG_PWM[nr], data->pwm_ctrl[nr]);
-	}
+	/* Manual duty has a separate register, so persist the map in either mode. */
+	data->pwm_temp_map[nr] = channel % 3;
+	data->pwm_ctrl[nr] = (data->pwm_ctrl[nr] & 0xfc) | data->pwm_temp_map[nr];
+	it87_write_value(data, IT87_REG_PWM[nr], data->pwm_ctrl[nr]);
 	it87_unlock(data);
 	return count;
 }
@@ -1232,7 +1200,7 @@ static ssize_t set_auto_pwm_slope(struct device *dev,
 	if (err)
 		return err;
 
-	data->auto_pwm[nr][1] = (data->auto_pwm[nr][1] & 0x80) | val;
+	data->auto_pwm[nr][1] = (it87_read_value(data, IT87_REG_AUTO_TEMP(nr, 4)) & 0x80) | val;
 	it87_write_value(data, IT87_REG_AUTO_TEMP(nr, 4),
 			 data->auto_pwm[nr][1]);
 	it87_unlock(data);
@@ -1280,6 +1248,8 @@ static ssize_t set_auto_temp(struct device *dev, struct device_attribute *attr,
 		return err;
 
 	if (!point) {
+		data->auto_temp[nr][1] = it87_read_value(data, IT87_REG_AUTO_TEMP(nr, 0));
+		data->auto_temp[nr][0] = it87_read_value(data, IT87_REG_AUTO_TEMP(nr, 5));
 		reg = data->auto_temp[nr][1] - TEMP_TO_REG(val);
 		reg = clamp_val(reg, 0, 0x1f) | (data->auto_temp[nr][0] & 0xe0);
 		data->auto_temp[nr][0] = reg;
@@ -1413,13 +1383,13 @@ static SENSOR_DEVICE_ATTR(pwm4_freq, S_IRUGO, show_pwm_freq, NULL, 3);
 static SENSOR_DEVICE_ATTR(pwm4_auto_channels_temp, S_IRUGO,
 			  show_pwm_temp_map, set_pwm_temp_map, 3);
 static SENSOR_DEVICE_ATTR_2(pwm4_auto_point1_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 1);
+			    show_auto_temp, set_auto_temp, 3, 1);
 static SENSOR_DEVICE_ATTR_2(pwm4_auto_point1_temp_hyst, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 0);
+			    show_auto_temp, set_auto_temp, 3, 0);
 static SENSOR_DEVICE_ATTR_2(pwm4_auto_point2_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 2);
+			    show_auto_temp, set_auto_temp, 3, 2);
 static SENSOR_DEVICE_ATTR_2(pwm4_auto_point3_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 3);
+			    show_auto_temp, set_auto_temp, 3, 3);
 static SENSOR_DEVICE_ATTR_2(pwm4_auto_start, S_IRUGO | S_IWUSR,
 			    show_auto_pwm, set_auto_pwm, 3, 0);
 static SENSOR_DEVICE_ATTR(pwm4_auto_slope, S_IRUGO | S_IWUSR,
@@ -1432,13 +1402,13 @@ static SENSOR_DEVICE_ATTR(pwm5_freq, S_IRUGO, show_pwm_freq, NULL, 4);
 static SENSOR_DEVICE_ATTR(pwm5_auto_channels_temp, S_IRUGO,
 			  show_pwm_temp_map, set_pwm_temp_map, 4);
 static SENSOR_DEVICE_ATTR_2(pwm5_auto_point1_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 1);
+			    show_auto_temp, set_auto_temp, 4, 1);
 static SENSOR_DEVICE_ATTR_2(pwm5_auto_point1_temp_hyst, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 0);
+			    show_auto_temp, set_auto_temp, 4, 0);
 static SENSOR_DEVICE_ATTR_2(pwm5_auto_point2_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 2);
+			    show_auto_temp, set_auto_temp, 4, 2);
 static SENSOR_DEVICE_ATTR_2(pwm5_auto_point3_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 3);
+			    show_auto_temp, set_auto_temp, 4, 3);
 static SENSOR_DEVICE_ATTR_2(pwm5_auto_start, S_IRUGO | S_IWUSR,
 			    show_auto_pwm, set_auto_pwm, 4, 0);
 static SENSOR_DEVICE_ATTR(pwm5_auto_slope, S_IRUGO | S_IWUSR,
@@ -1451,13 +1421,13 @@ static SENSOR_DEVICE_ATTR(pwm6_freq, S_IRUGO, show_pwm_freq, NULL, 5);
 static SENSOR_DEVICE_ATTR(pwm6_auto_channels_temp, S_IRUGO,
 			  show_pwm_temp_map, set_pwm_temp_map, 5);
 static SENSOR_DEVICE_ATTR_2(pwm6_auto_point1_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 1);
+			    show_auto_temp, set_auto_temp, 5, 1);
 static SENSOR_DEVICE_ATTR_2(pwm6_auto_point1_temp_hyst, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 0);
+			    show_auto_temp, set_auto_temp, 5, 0);
 static SENSOR_DEVICE_ATTR_2(pwm6_auto_point2_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 2);
+			    show_auto_temp, set_auto_temp, 5, 2);
 static SENSOR_DEVICE_ATTR_2(pwm6_auto_point3_temp, S_IRUGO | S_IWUSR,
-			    show_auto_temp, set_auto_temp, 2, 3);
+			    show_auto_temp, set_auto_temp, 5, 3);
 static SENSOR_DEVICE_ATTR_2(pwm6_auto_start, S_IRUGO | S_IWUSR,
 			    show_auto_pwm, set_auto_pwm, 5, 0);
 static SENSOR_DEVICE_ATTR(pwm6_auto_slope, S_IRUGO | S_IWUSR,
@@ -1920,6 +1890,9 @@ static umode_t it87_auto_pwm_is_visible(struct kobject *kobj,
 	if (index >= 33) {	/* pwm 4..6 */
 		i = (index - 33) / 6 + 3;
 		a = (index - 33) % 6 + 4;
+		/* Skip the absent auto_point4_temp before auto_start and auto_slope. */
+		if (a >= 8)
+			a++;
 	}
 
 	if (!(data->has_pwm & BIT(i)))
@@ -2109,7 +2082,6 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 
 	superio_select(sioaddr, PME);
 	reg = superio_inb(sioaddr, IT87_SPECIAL_CFG_REG);
-	sio_data->ec_special_config = reg;
 	sio_data->smbus_bitmap = reg & it8689e_config.smbus_bitmap;
 
 exit:
@@ -2183,23 +2155,11 @@ static void it87_init_device(struct platform_device *pdev)
 	struct it87_data *data = platform_get_drvdata(pdev);
 	int tmp, i;
 
-	/*
-	 * For each PWM channel:
-	 * - If it is in automatic mode, setting to manual mode should set
-	 *   the fan to full speed by default.
-	 * - If it is in manual mode, we need a mapping to temperature
-	 *   channels to use when later setting to automatic mode later.
-	 *   Use a 1:1 mapping by default (we are clueless.)
-	 * In both cases, the value can (and should) be changed by the user
-	 * prior to switching to a different mode.
-	 * IT8689E has separate registers for temperature mapping and manual
-	 * duty cycle, but these defaults still give predictable state before
-	 * the first explicit user setting.
-	 */
+	/* Cache defaults only; preserve the firmware settings on the chip. */
 	for (i = 0; i < NUM_AUTO_PWM; i++) {
-		data->pwm_temp_map[i] = i;
-		data->pwm_duty[i] = 0x7f;	/* Full speed */
-		data->auto_pwm[i][3] = 0x7f;	/* Full speed, hard-coded */
+		data->pwm_temp_map[i] = i % 3;
+		data->pwm_duty[i] = 0xff;
+		data->auto_pwm[i][3] = 0xff;
 	}
 
 	it87_check_limit_regs(data);
@@ -2260,11 +2220,7 @@ static int it87_check_pwm(struct device *dev)
 			 * inverting all fan speed values.
 			 */
 			int i;
-			u8 pwm[3];
-
-			for (i = 0; i < ARRAY_SIZE(pwm); i++)
-				pwm[i] = it87_read_value(data,
-							 IT87_REG_PWM[i]);
+			u8 duty[3];
 
 			/*
 			 * If any fan is in automatic pwm mode, the polarity
@@ -2272,20 +2228,19 @@ static int it87_check_pwm(struct device *dev)
 			 * better don't change anything (but still disable the
 			 * PWM interface).
 			 */
-			if (!((pwm[0] | pwm[1] | pwm[2]) & 0x80)) {
-				dev_info(dev,
-					 "Reconfiguring PWM to active high polarity\n");
-				it87_write_value(data, IT87_REG_FAN_CTL,
-						 tmp | 0x87);
-				for (i = 0; i < 3; i++)
-					it87_write_value(data,
-							 IT87_REG_PWM[i],
-							 0x7f & ~pwm[i]);
-				return 1;
+			for (i = 0; i < ARRAY_SIZE(duty); i++) {
+				if (it87_read_value(data, IT87_REG_PWM[i]) & BIT(7)) {
+					dev_info(dev, "Not changing polarity in automatic mode\n");
+					return 0;
+				}
+				duty[i] = it87_read_value(data, IT87_REG_PWM_DUTY[i]);
 			}
 
-			dev_info(dev,
-				 "PWM configuration is too broken to be fixed\n");
+			dev_info(dev, "Reconfiguring PWM to active high polarity\n");
+			it87_write_value(data, IT87_REG_FAN_CTL, tmp | 0x87);
+			for (i = 0; i < ARRAY_SIZE(duty); i++)
+				it87_write_value(data, IT87_REG_PWM_DUTY[i], 0xff - duty[i]);
+			return 1;
 		}
 
 		return 0;
@@ -2308,6 +2263,8 @@ static int it87_probe(struct platform_device *pdev)
 	int err;
 
 	res = platform_get_resource(pdev, IORESOURCE_IO, 0);
+	if (!res || !sio_data)
+		return -ENODEV;
 	if (!devm_request_region(&pdev->dev, res->start, IT87_EC_EXTENT,
 				 DRVNAME)) {
 		dev_err(dev, "Failed to request region 0x%lx-0x%lx\n",
@@ -2323,7 +2280,6 @@ static int it87_probe(struct platform_device *pdev)
 	data->addr = res->start;
 	data->sioaddr = sio_data->sioaddr;
 	data->smbus_bitmap = sio_data->smbus_bitmap;
-	data->ec_special_config = sio_data->ec_special_config;
 
 	platform_set_drvdata(pdev, data);
 
@@ -2336,7 +2292,7 @@ static int it87_probe(struct platform_device *pdev)
 	/* Now, we do the remaining detection. */
 	if ((it87_read_value(data, IT87_REG_CONFIG) & 0x80) ||
 	    it87_read_value(data, IT87_REG_CHIPID) != 0x90) {
-		smbus_enable(data);
+		smbus_restore(data);
 		return -ENODEV;
 	}
 
@@ -2356,6 +2312,8 @@ static int it87_probe(struct platform_device *pdev)
 		data->in_scaled |= BIT(9);	/* in9 is AVCC */
 
 	data->has_temp = 0x07;
+	/* Sysfs visibility is evaluated after SMBus access is restored. */
+	data->sensor = it87_read_value(data, IT87_REG_TEMP_ENABLE);
 	data->in_internal = sio_data->internal;
 	data->has_in = 0x3ff & ~sio_data->skip_in;
 
@@ -2384,7 +2342,7 @@ static int it87_probe(struct platform_device *pdev)
 	/* Initialize the IT87 chip */
 	it87_init_device(pdev);
 
-	smbus_enable(data);
+	smbus_restore(data);
 
 	/* Prepare for sysfs hooks */
 	data->groups[0] = &it87_group;
@@ -2428,9 +2386,7 @@ static int it87_resume(struct device *dev)
 
 	it87_unlock(data);
 
-	it87_update_device(dev);
-
-	return 0;
+	return PTR_ERR_OR_ZERO(it87_update_device(dev));
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(it87_dev_pm_ops, NULL, it87_resume);
@@ -2439,6 +2395,7 @@ static struct platform_driver it87_driver = {
 	.driver = {
 		.name	= DRVNAME,
 		.pm     = pm_sleep_ptr(&it87_dev_pm_ops),
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 	.probe	= it87_probe,
 };
@@ -2482,6 +2439,16 @@ static int __init it87_device_add(int index, unsigned short address,
 	if (err) {
 		pr_err("Device addition failed (%d)\n", err);
 		goto exit_device_put;
+	}
+
+	/* platform_device_add() can succeed even when probe failed. */
+	device_lock(&pdev->dev);
+	if (!device_is_bound(&pdev->dev))
+		err = -ENODEV;
+	device_unlock(&pdev->dev);
+	if (err) {
+		platform_device_unregister(pdev);
+		return err;
 	}
 
 	it87_pdev[index] = pdev;
@@ -2549,6 +2516,7 @@ static void __exit sm_it87_exit(void)
 
 MODULE_AUTHOR("Chris Gauthron, Jean Delvare <jdelvare@suse.de>");
 MODULE_DESCRIPTION("IT8689E hardware monitoring driver");
+MODULE_VERSION("0.1.3");
 
 module_param(ignore_resource_conflict, bool, 0);
 MODULE_PARM_DESC(ignore_resource_conflict, "Ignore ACPI resource conflict");
